@@ -4,6 +4,7 @@ import { Html5Qrcode } from "html5-qrcode";
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  sendPasswordResetEmail,
   signOut,
   onAuthStateChanged
 } from "firebase/auth";
@@ -117,6 +118,8 @@ export default function App() {
   const [phoneOrEmail, setPhoneOrEmail] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
+  const [resetNotice, setResetNotice] = useState("");
+  const [sendingReset, setSendingReset] = useState(false);
 
   const [clientsList, setClientsList] = useState([]);
   const [selectedClientId, setSelectedClientId] = useState("");
@@ -140,6 +143,9 @@ export default function App() {
   const [bookBarber, setBookBarber] = useState("");
   const [bookDate, setBookDate] = useState("");
   const [bookTime, setBookTime] = useState("04:00 PM");
+
+  const currentRole = (userProfile?.rol || "").toLowerCase();
+  const canAccess = (roles) => Boolean(userProfile) && roles.includes(currentRole);
 
   useEffect(() => {
     clientsRef.current = clientsList;
@@ -176,7 +182,9 @@ export default function App() {
               setUserProfile({
                 uid: firebaseUser.uid,
                 ...rawData,
-                rol: rolNormalizado || "cliente"
+                rol: ["cliente", "barbero", "superadmin"].includes(rolNormalizado)
+                  ? rolNormalizado
+                  : "cliente"
               });
             } else {
               setUserProfile({
@@ -234,7 +242,7 @@ export default function App() {
         if (barbers.length > 0) {
           setBookBarber((prev) => prev || barbers[0].nombre);
 
-          if (userProfile.rol === "barbero" || userProfile.rol === "superadmin") {
+          if (currentRole === "barbero" || currentRole === "superadmin") {
             const matchByDocId = barbers.find((b) => b.id === userProfile.uid);
             const matchByFieldUid = barbers.find((b) => b.uid === userProfile.uid);
             const matchByEmail =
@@ -248,7 +256,7 @@ export default function App() {
                 (b) => (b.nombre || "").toLowerCase() === userProfile.nombre.toLowerCase()
               );
 
-            if (userProfile.rol === "barbero") {
+            if (currentRole === "barbero") {
               const assigned = matchByDocId || matchByFieldUid || matchByEmail || matchByName;
               if (assigned) {
                 setActiveBarberId(assigned.id);
@@ -272,7 +280,7 @@ export default function App() {
       }
     );
 
-    if (userProfile.rol !== "barbero" && userProfile.rol !== "superadmin") {
+    if (!canAccess(["barbero", "superadmin"])) {
       return () => {
         unsubBarbers();
       };
@@ -312,7 +320,7 @@ export default function App() {
     );
 
     let unsubHistory = null;
-    if (userProfile.rol === "superadmin") {
+    if (canAccess(["superadmin"])) {
       unsubHistory = onSnapshot(
         collection(db, "cortes_caja"),
         (snap) => {
@@ -333,11 +341,12 @@ export default function App() {
       unsubProds();
       if (unsubHistory) unsubHistory();
     };
-  }, [userProfile]);
+  }, [userProfile, currentRole]);
 
   async function handleAuthSubmit(e) {
     e.preventDefault();
     setAuthError("");
+    setResetNotice("");
     try {
       if (!staffLoginMode && authMode === "register") {
         const email = phoneToAuthEmail(phoneOrEmail);
@@ -363,9 +372,36 @@ export default function App() {
     }
   }
 
+  async function handlePasswordReset() {
+    setAuthError("");
+    setResetNotice("");
+    const target = phoneOrEmail.trim();
+
+    if (!staffLoginMode || !target.includes("@")) {
+      setAuthError(
+        "La recuperación automática por correo aplica para cuentas con correo asignado (Barbero / Superadmin). Si eres cliente con teléfono y olvidaste tu clave, contacta a la barbería por WhatsApp."
+      );
+      return;
+    }
+
+    try {
+      setSendingReset(true);
+      await sendPasswordResetEmail(auth, target);
+      setResetNotice(
+        `Se envió un enlace para restablecer tu contraseña a ${target}. Revisa tu bandeja de entrada o spam.`
+      );
+    } catch (err) {
+      console.error("Error enviando recuperación:", err);
+      setAuthError(err.message || "No se pudo enviar el correo de recuperación.");
+    } finally {
+      setSendingReset(false);
+    }
+  }
+
   async function handleLogout() {
     await stopQrScanner();
     setScannerOpen(false);
+    setBookingOpen(false);
     await signOut(auth);
     setUserProfile(null);
     setBarbersList([]);
@@ -373,6 +409,7 @@ export default function App() {
   }
 
   async function addBarberEarnings(cutsDelta, revenueDelta) {
+    if (!canAccess(["barbero", "superadmin"])) return false;
     if (!activeBarberId) {
       setFeedback("Aviso: no hay un documento de barbero seleccionado o vinculado para sumar.");
       return false;
@@ -387,7 +424,7 @@ export default function App() {
   }
 
   async function stampSpecificClient(client, origin = "manual") {
-    if (!client) return;
+    if (!canAccess(["barbero", "superadmin"]) || !client) return;
     setSelectedClientId(client.uid);
 
     const clientRef = doc(db, "usuarios", client.uid);
@@ -416,6 +453,7 @@ export default function App() {
   stampFnRef.current = stampSpecificClient;
 
   async function handleStampClient() {
+    if (!canAccess(["barbero", "superadmin"])) return;
     setFeedback("");
     const client = clientsList.find((c) => c.uid === selectedClientId);
     if (!client) return;
@@ -423,6 +461,7 @@ export default function App() {
   }
 
   async function processScannedCode(rawValue) {
+    if (!canAccess(["barbero", "superadmin"])) return;
     const cleanCode = (rawValue || "").trim().toUpperCase();
     if (!cleanCode) return;
 
@@ -462,8 +501,9 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!scannerOpen) {
+    if (!scannerOpen || !canAccess(["barbero", "superadmin"])) {
       stopQrScanner();
+      if (scannerOpen) setScannerOpen(false);
       return;
     }
 
@@ -499,9 +539,10 @@ export default function App() {
       clearTimeout(timer);
       stopQrScanner();
     };
-  }, [scannerOpen]);
+  }, [scannerOpen, currentRole]);
 
   async function handleSellProduct(prodId) {
+    if (!canAccess(["barbero", "superadmin"])) return;
     setFeedback("");
     const prod = inventoryList.find((p) => p.id === prodId);
     if (!prod || (prod.stock || 0) <= 0) return;
@@ -515,6 +556,10 @@ export default function App() {
   }
 
   async function handleRestockProduct(prod, qty) {
+    if (!canAccess(["superadmin"])) {
+      setFeedback("Solo Superadmin puede reponer stock en el inventario.");
+      return;
+    }
     const amount = parseInt(qty, 10);
     if (!prod || isNaN(amount) || amount <= 0) return;
 
@@ -529,7 +574,7 @@ export default function App() {
   }
 
   async function handleDailyCashClose(summary) {
-    if (userProfile?.rol !== "superadmin" || barbersList.length === 0 || closingDay) return;
+    if (!canAccess(["superadmin"]) || barbersList.length === 0 || closingDay) return;
 
     const confirmed = window.confirm(
       `¿Confirmas realizar el corte de caja diario?\n\nCortes totales: ${summary.totalCortesHoy}\nCaja total: $${summary.totalGeneralDia}\nComisiones barberos: $${summary.totalComisiones}\nGanancia barbería: $${summary.gananciaBarberiaDia}\n\nSe guardará en el historial y se reiniciarán en 0 los contadores del día.`
@@ -575,6 +620,7 @@ export default function App() {
 
   function sendWhatsAppBooking(e) {
     e.preventDefault();
+    if (!canAccess(["cliente"])) return;
     const chosenBarber = bookBarber || (barbersList[0]?.nombre ?? "Barbero disponible");
     const msg = encodeURIComponent(
       `Hola Barbería y Studio Élite, soy ${userProfile.nombre} (Tarjeta ${userProfile.cardNumber}). Quiero agendar cita con ${chosenBarber} el ${bookDate} a las ${bookTime}.`
@@ -674,6 +720,12 @@ export default function App() {
               </p>
             )}
 
+            {resetNotice && (
+              <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-2.5">
+                {resetNotice}
+              </p>
+            )}
+
             <form onSubmit={handleAuthSubmit} className="space-y-3">
               {!staffLoginMode && authMode === "register" && (
                 <input
@@ -704,6 +756,19 @@ export default function App() {
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-white"
               />
 
+              {(staffLoginMode || authMode === "login") && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={sendingReset}
+                    onClick={handlePasswordReset}
+                    className="text-xs text-zinc-400 hover:text-white underline disabled:opacity-50"
+                  >
+                    {sendingReset ? "Enviando enlace..." : "¿Olvidaste tu contraseña?"}
+                  </button>
+                </div>
+              )}
+
               <button
                 type="submit"
                 className={`w-full py-3 rounded-xl font-extrabold text-sm transition ${theme.accentBg}`}
@@ -720,7 +785,11 @@ export default function App() {
               {!staffLoginMode ? (
                 <button
                   type="button"
-                  onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}
+                  onClick={() => {
+                    setAuthError("");
+                    setResetNotice("");
+                    setAuthMode(authMode === "login" ? "register" : "login");
+                  }}
                   className="underline hover:text-white"
                 >
                   {authMode === "login" ? "¿No tienes tarjeta? Regístrate" : "Ya tengo tarjeta, iniciar sesión"}
@@ -731,14 +800,18 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setStaffLoginMode(!staffLoginMode)}
+                onClick={() => {
+                  setAuthError("");
+                  setResetNotice("");
+                  setStaffLoginMode(!staffLoginMode);
+                }}
                 className="underline hover:text-white"
               >
                 {staffLoginMode ? "Soy cliente" : "Acceso barbero / superadmin"}
               </button>
             </div>
           </div>
-        ) : userProfile.rol === "cliente" ? (
+        ) : canAccess(["cliente"]) ? (
           <div className="space-y-5">
             <div className="rounded-[2rem] bg-zinc-900 border border-zinc-800 p-5 sm:p-6 shadow-2xl space-y-6">
               <div
@@ -854,7 +927,7 @@ export default function App() {
               <i className="fa-brands fa-whatsapp text-lg"></i> Agendar Cita con Barbero
             </button>
           </div>
-        ) : (
+        ) : canAccess(["barbero", "superadmin"]) ? (
           <div className="space-y-5">
             {feedback && (
               <div className="bg-zinc-900 border border-emerald-500/40 text-emerald-300 text-xs rounded-2xl p-3.5">
@@ -901,7 +974,7 @@ export default function App() {
             <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="font-bold text-sm text-white">Inventario y Venta de Productos</h2>
-                {userProfile.rol === "superadmin" && (
+                {canAccess(["superadmin"]) && (
                   <span className="text-[11px] text-emerald-400 font-semibold">
                     Reposición habilitada
                   </span>
@@ -936,7 +1009,7 @@ export default function App() {
                           </button>
                         </div>
 
-                        {userProfile.rol === "superadmin" && (
+                        {canAccess(["superadmin"]) && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-zinc-800/80">
                             <span className="text-[11px] text-zinc-400 mr-1">Subir stock:</span>
                             <button
@@ -979,7 +1052,7 @@ export default function App() {
               )}
             </div>
 
-            {userProfile.rol === "superadmin" && (() => {
+            {canAccess(["superadmin"]) && (() => {
               const totals = barbersList.reduce(
                 (acc, b) => {
                   const cortes = b.cortesHoy || 0;
@@ -1097,7 +1170,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* HISTORIAL DE CORTES DE CAJA */}
                   <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <h2 className="font-bold text-sm text-white">
@@ -1159,9 +1231,13 @@ export default function App() {
               );
             })()}
           </div>
+        ) : (
+          <div className="bg-zinc-900 border border-red-500/40 text-red-300 text-xs rounded-2xl p-4">
+            Rol no autorizado para esta vista. Cierra sesión e ingresa con una cuenta válida.
+          </div>
         )}
 
-        {scannerOpen && (
+        {scannerOpen && canAccess(["barbero", "superadmin"]) && (
           <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
             <div className="bg-zinc-900 border border-zinc-800 rounded-3xl w-full max-w-md p-6 space-y-4">
               <div className="flex justify-between items-center">
@@ -1189,7 +1265,7 @@ export default function App() {
           </div>
         )}
 
-        {bookingOpen && (
+        {bookingOpen && canAccess(["cliente"]) && (
           <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
             <form
               onSubmit={sendWhatsAppBooking}
